@@ -409,13 +409,14 @@ async function runExpensiveGitStatus(input: {
   cwd: string;
   operation: string;
   fairnessKeys?: readonly string[];
+  cacheTtlMs?: number;
 }) {
   return workspaceGitOperationScheduler.run({
     workspacePath: input.cwd,
     args: input.args,
     operation: input.operation,
     fairnessKeys: input.fairnessKeys,
-    cacheTtlMs: 0,
+    cacheTtlMs: input.cacheTtlMs ?? 0,
     // Nested task worktrees can exceed the scheduler's 1 MiB default.
     // Keep exact file counts for readiness and reconciliation checks.
     maxStdoutBytes: 32 * 1024 * 1024,
@@ -792,7 +793,12 @@ async function quarantineRestoreDirtyWorkspaceBranch(input: {
   }
 }
 
-async function inspectGitCloseReadiness(workspace: ExecutionWorkspace): Promise<{
+const SHARED_CHECKOUT_SWEEP_STATUS_CACHE_TTL_MS = 10_000;
+
+async function inspectGitCloseReadiness(
+  workspace: ExecutionWorkspace,
+  options: { statusCacheTtlMs?: number } = {},
+): Promise<{
   git: ExecutionWorkspaceCloseGitReadiness | null;
   warnings: string[];
   statusInspectionSucceeded: boolean;
@@ -869,6 +875,7 @@ async function inspectGitCloseReadiness(workspace: ExecutionWorkspace): Promise<
           `workspace:${workspace.id}`,
           ...(workspace.sourceIssueId ? [`issue:${workspace.sourceIssueId}`] : []),
         ],
+        cacheTtlMs: options.statusCacheTtlMs,
       })).stdout;
       for (const line of statusOutput.split(/\r?\n/)) {
         if (!line) continue;
@@ -1378,10 +1385,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
       .limit(100);
   }
 
-  async function assessDelivery(
-    workspace: ExecutionWorkspaceRow,
-    git: ExecutionWorkspaceCloseGitReadiness | null,
-  ) {
+  async function assessIssueTree(workspace: ExecutionWorkspaceRow) {
     const issueTree = await listWorkspaceIssueTree(workspace);
     const sourceIssue = issueTree.find((issue) => issue.id === workspace.sourceIssueId) ?? null;
     const sourceIssueTerminal = Boolean(sourceIssue && TERMINAL_ISSUE_STATUSES.has(sourceIssue.status));
@@ -1397,6 +1401,16 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         cooldownAnchor = terminalAt;
       }
     }
+    return { sourceIssueTerminal, subtreeTerminal, cooldownAnchor };
+  }
+
+  async function assessDelivery(
+    workspace: ExecutionWorkspaceRow,
+    git: ExecutionWorkspaceCloseGitReadiness | null,
+    issueTreeAssessment?: Awaited<ReturnType<typeof assessIssueTree>>,
+  ) {
+    const { sourceIssueTerminal, subtreeTerminal, cooldownAnchor } =
+      issueTreeAssessment ?? await assessIssueTree(workspace);
     let mergedPullRequest = false;
     let pullRequestStateUnknown = false;
     const workspaceHeadSha = git?.repoRoot && git.workspacePath
@@ -2621,17 +2635,11 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
       };
 
       for (const workspace of candidates) {
-        const executionWorkspace = toExecutionWorkspace(workspace);
-        const { git, statusInspectionSucceeded } = await inspectGitCloseReadiness(executionWorkspace);
-        if (!statusInspectionSucceeded) {
-          result.skippedUndelivered += 1;
-          continue;
-        }
-        const assessment = await assessDelivery(workspace, git);
+        const issueTreeAssessment = await assessIssueTree(workspace);
         const reopenPending = metadataHasReopenPendingConsumption(
           workspace.metadata as Record<string, unknown> | null,
         );
-        if (!assessment.sourceIssueTerminal || !assessment.subtreeTerminal) {
+        if (!issueTreeAssessment.sourceIssueTerminal || !issueTreeAssessment.subtreeTerminal) {
           if (reopenPending) {
             // The source issue left the terminal state, so the reopen transition
             // committed. Clear the reopen-pending flag under the lifecycle lock so
@@ -2647,17 +2655,6 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           result.skippedNonTerminalTree += 1;
           continue;
         }
-        if (assessment.workspaceDirty) {
-          result.skippedUndelivered += 1;
-          continue;
-        }
-        if (
-          assessment.deliveryState !== "merged_via_pr"
-          && assessment.deliveryState !== "merged_by_ancestry"
-        ) {
-          result.skippedUndelivered += 1;
-          continue;
-        }
         // Hold the archive during the cooldown window. The anchor is the most
         // recent terminal timestamp across the issue tree. A person can reopen
         // the work inside this window. A cooldown of 0 disables the check, so the
@@ -2669,10 +2666,31 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           : null;
         if (
           cooldownCutoff
-          && assessment.cooldownAnchor
-          && assessment.cooldownAnchor.getTime() > cooldownCutoff.getTime()
+          && issueTreeAssessment.cooldownAnchor
+          && issueTreeAssessment.cooldownAnchor.getTime() > cooldownCutoff.getTime()
         ) {
           result.skippedCooldown += 1;
+          continue;
+        }
+        const executionWorkspace = toExecutionWorkspace(workspace);
+        const sharesCheckoutPath = workspace.providerType === "local_fs";
+        const { git, statusInspectionSucceeded } = await inspectGitCloseReadiness(executionWorkspace, {
+          statusCacheTtlMs: sharesCheckoutPath ? SHARED_CHECKOUT_SWEEP_STATUS_CACHE_TTL_MS : 0,
+        });
+        if (!statusInspectionSucceeded) {
+          result.skippedUndelivered += 1;
+          continue;
+        }
+        const assessment = await assessDelivery(workspace, git, issueTreeAssessment);
+        if (assessment.workspaceDirty) {
+          result.skippedUndelivered += 1;
+          continue;
+        }
+        if (
+          assessment.deliveryState !== "merged_via_pr"
+          && assessment.deliveryState !== "merged_by_ancestry"
+        ) {
+          result.skippedUndelivered += 1;
           continue;
         }
         if (reopenPending) {

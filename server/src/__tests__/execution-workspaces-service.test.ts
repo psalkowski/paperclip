@@ -604,6 +604,25 @@ describeEmbeddedPostgres("executionWorkspaceService.getCloseReadiness", () => {
     }
   }, 20_000);
 
+  it("sees worktree edits made between back-to-back sweeps", async () => {
+    const seeded = await seedTerminalWorkspace({ mergedPr: true, activeRun: true });
+
+    const firstSweep = await svc.sweepTerminalWorkspaces();
+    expect(firstSweep).toMatchObject({ archived: 0, skippedActiveRun: 1 });
+
+    await fs.writeFile(path.join(seeded.worktreePath, "unsaved.txt"), "late edit\n", "utf8");
+    await db.update(issues).set({ checkoutRunId: null }).where(eq(issues.id, seeded.sourceIssueId));
+
+    const secondSweep = await svc.sweepTerminalWorkspaces();
+    const [workspace] = await db
+      .select({ status: executionWorkspaces.status })
+      .from(executionWorkspaces)
+      .where(eq(executionWorkspaces.id, seeded.executionWorkspaceId));
+
+    expect(secondSweep).toMatchObject({ archived: 0, skippedUndelivered: 1 });
+    expect(workspace?.status).toBe("active");
+  }, 20_000);
+
   it("skips a sweep that starts while another sweep runs", async () => {
     // The scheduler can start a second sweep before the first one finishes. The
     // sweeps share the cursor and the boundary. A concurrent sweep must skip
@@ -934,6 +953,87 @@ describeEmbeddedPostgres("executionWorkspaceService.getCloseReadiness", () => {
       expect(sweep).toMatchObject({ archived: 0, skippedCooldown: 1 });
       expect(await statusOf(seeded.executionWorkspaceId)).toBe("active");
     }, 20_000);
+
+    it("scans git status only for terminal candidates past the cooldown, once per shared checkout", async () => {
+      const insideSweepBoundary = new Date(nowMs - DAY_MS);
+      const openTree = await seedTerminalWorkspace({ childStatus: "todo" });
+      const coolingDown = await seedTerminalWorkspace({ mergedPr: true });
+      await db
+        .update(issues)
+        .set({ completedAt: new Date(nowMs - DAY_MS) })
+        .where(eq(issues.id, coolingDown.sourceIssueId));
+      const sharedCheckout = await seedTerminalWorkspace();
+      const sharedSessionIds = [randomUUID(), randomUUID()];
+      for (const executionWorkspaceId of sharedSessionIds) {
+        const sourceIssueId = randomUUID();
+        await db.insert(executionWorkspaces).values({
+          id: executionWorkspaceId,
+          companyId: sharedCheckout.companyId,
+          projectId: sharedCheckout.projectId,
+          mode: "shared_workspace",
+          strategyType: "project_primary",
+          name: "Shared checkout session",
+          status: "active",
+          cwd: sharedCheckout.repoRoot,
+          providerType: "local_fs",
+          repoUrl: "https://github.com/paperclipai/paperclip.git",
+          baseRef: "main",
+        });
+        await db.insert(issues).values({
+          id: sourceIssueId,
+          companyId: sharedCheckout.companyId,
+          projectId: sharedCheckout.projectId,
+          title: "Shared checkout task",
+          status: "done",
+          priority: "medium",
+          completedAt: new Date(nowMs - 10 * DAY_MS),
+          executionWorkspaceId,
+        });
+        await db
+          .update(executionWorkspaces)
+          .set({ sourceIssueId })
+          .where(eq(executionWorkspaces.id, executionWorkspaceId));
+      }
+      await db
+        .update(executionWorkspaces)
+        .set({ status: "archived", closedAt: insideSweepBoundary })
+        .where(eq(executionWorkspaces.id, sharedCheckout.executionWorkspaceId));
+      await fs.writeFile(path.join(sharedCheckout.repoRoot, "scratch.txt"), "local edits\n", "utf8");
+      await db
+        .update(executionWorkspaces)
+        .set({ updatedAt: insideSweepBoundary })
+        .where(inArray(executionWorkspaces.id, [
+          openTree.executionWorkspaceId,
+          coolingDown.executionWorkspaceId,
+          ...sharedSessionIds,
+        ]));
+
+      const originalRun = workspaceGitOperationScheduler.run.bind(workspaceGitOperationScheduler);
+      const scannedPaths: string[] = [];
+      const statusSpy = vi.spyOn(workspaceGitOperationScheduler, "run")
+        .mockImplementation(async (input) => {
+          const result = await originalRun(input);
+          if (input.operation === "execution_workspaces.close_readiness_status" && !result.cacheHit) {
+            scannedPaths.push(input.workspacePath);
+          }
+          return result;
+        });
+
+      try {
+        const sweep = await cooldownService(7).sweepTerminalWorkspaces();
+
+        expect(sweep).toMatchObject({
+          checked: 4,
+          archived: 0,
+          skippedNonTerminalTree: 1,
+          skippedCooldown: 1,
+          skippedUndelivered: 2,
+        });
+        expect(scannedPaths).toEqual([sharedCheckout.repoRoot]);
+      } finally {
+        statusSpy.mockRestore();
+      }
+    }, 30_000);
   });
 
   it("does not treat an unrelated inbound issue mention as delivery evidence", async () => {
