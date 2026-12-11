@@ -10,6 +10,7 @@ import {
   hasConversationContinuationPolicy,
 } from "../conversation-continuation.js";
 import { legacyExecutionNeedsReconciliationWithEvidence } from "../legacy-execution-recovery.js";
+import { isPreDispatchOwnershipWaitVerified } from "../pre-dispatch-review-wait.js";
 import {
   executionFailureRetryCount,
   executionRetryAttemptCount,
@@ -498,7 +499,8 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       };
     }
 
-    if (await legacyExecutionNeedsReconciliationWithEvidence(db, run)) {
+    const neverStarted = await isPreDispatchOwnershipWaitVerified(db, run);
+    if (neverStarted || await legacyExecutionNeedsReconciliationWithEvidence(db, run)) {
       return {
         outcome: "not_scheduled" as const,
         reason:

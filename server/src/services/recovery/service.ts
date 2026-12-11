@@ -97,6 +97,7 @@ import {
   legacyExecutionNeedsReconciliationWithEvidence,
   terminalizeLegacyExecution,
 } from "../legacy-execution-recovery.js";
+import { hasBlockedStageHandoff } from "../blocked-stage-handoff.js";
 import { issueTreeControlService } from "../issue-tree-control.js";
 import { isExternalChatPresentationContext } from "../heartbeat-run-summary.js";
 import {
@@ -4639,6 +4640,7 @@ export function recoveryService(
         result.operatorCancelExempted += 1;
         continue;
       }
+      const stageHandoffSaved = await hasBlockedStageHandoff(db, issue.companyId, issue.id, agentId);
       if (
         executionRecoverySource &&
         executionRecoverySource.agentId === agentId &&
@@ -4666,6 +4668,10 @@ export function recoveryService(
           result.issueIds.push(issue.id);
           continue;
         }
+      }
+      if (stageHandoffSaved || await hasBlockedStageHandoff(db, issue.companyId, issue.id, agentId)) {
+        result.skipped += 1;
+        continue;
       }
       if (await isInvocationBudgetBlocked(issue, agentId)) {
         const classification = classifyContinuationFailure(latestRun);

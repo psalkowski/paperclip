@@ -30,6 +30,7 @@ import {
   undeliveredLegacyUserCommentIds,
 } from "../explicit-native-continuation.js";
 import { canRetryStoppedRun } from "../cancelled-native-startup.js";
+import { blockedStageHandoffPredicate, STAGE_RETURN_WAKE_ROLE } from "../blocked-stage-handoff.js";
 import { getExecutionBlocker } from "../execution-blocker.js";
 import { isConversationAdapter } from "../conversation-continuation.js";
 import { recordExecutionWait } from "../execution-wait.js";
@@ -222,10 +223,6 @@ export const DEFERRED_WAKE_CONTEXT_KEY = "_paperclipWakeContext";
 const READMIT_STAGE_HANDOFF_AFTER_MS = 30_000;
 
 const STAGE_HANDOFF_READMIT_STATUSES = ["todo", "in_progress", "in_review", "blocked"] as const;
-
-/** A changes-requested decision wakes the executor named by `returnAssignee`,
- * while the stage stays on the reviewer who requested the changes. */
-const STAGE_RETURN_WAKE_ROLE = "executor";
 
 export const EXECUTION_PATH_HEARTBEAT_RUN_STATUSES = [
   "queued",
@@ -1780,27 +1777,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         eq(issues.assigneeAgentId, agentWakeupRequests.agentId)))
       .innerJoin(companies, and(eq(companies.id, issues.companyId), eq(companies.status, "active")))
       .where(and(
-        eq(agentWakeupRequests.status, "skipped"),
-        eq(agentWakeupRequests.reason, "execution_reconciliation_required"),
-        sql`${agentWakeupRequests.payload}->'executionWait' is not null`,
-        sql`${agentWakeupRequests.payload}->'executionWait'->>'recoveryActionId' is null`,
-        sql`${agentWakeupRequests.payload}->'executionWait'->>'readmittedAt' is null`,
-        // The task must still wait on the same stage and participant.
-        sql`${issues.executionState}->>'currentStageId' = ${agentWakeupRequests.payload}->'executionStage'->>'stageId'`,
-        or(
-          and(
-            sql`${issues.executionState}->>'status' = 'pending'`,
-            sql`${issues.executionState}->'currentParticipant'->>'agentId' = ${agentWakeupRequests.agentId}::text`,
-            sql`${agentWakeupRequests.payload}->'executionStage'->>'wakeRole' is distinct from ${STAGE_RETURN_WAKE_ROLE}`,
-          ),
-          // A return wake stays valid only while the stage's own changes-requested
-          // decision still waits on this executor; resubmitting moves the state on.
-          and(
-            sql`${issues.executionState}->>'status' = 'changes_requested'`,
-            sql`${issues.executionState}->'returnAssignee'->>'agentId' = ${agentWakeupRequests.agentId}::text`,
-            sql`${agentWakeupRequests.payload}->'executionStage'->>'wakeRole' = ${STAGE_RETURN_WAKE_ROLE}`,
-          ),
-        ),
+        blockedStageHandoffPredicate(),
         isNull(issues.executionRunId),
         // Only statuses admission accepts, so a parked task adds no refusals.
         inArray(issues.status, [...STAGE_HANDOFF_READMIT_STATUSES]),

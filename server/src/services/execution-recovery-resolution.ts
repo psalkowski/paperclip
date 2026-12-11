@@ -5,7 +5,7 @@ import { claimedAdapterType, conversationRecoveryActionPredicate, getConversatio
 import { persistActivity } from "./activity-log.js";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
 import { logger } from "../middleware/logger.js";
-import { and, eq, inArray, isNull, not, or, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, ne, not, or, sql } from "drizzle-orm";
 import {
   chatActions,
   environmentLeases,
@@ -23,8 +23,10 @@ import {
 } from "@paperclipai/shared";
 import { parseIssueExecutionState } from "./issue-execution-policy.js";
 import { isSupersededConversationRun } from "./agent-conversations.js";
+import { LEGACY_RECOVERY_CAUSE } from "./legacy-execution-recovery.js";
 import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
+import { isPreDispatchOwnershipWaitVerified } from "./pre-dispatch-review-wait.js";
 
 /** An operator records observed outcomes; this is not permission to blindly retry. */
 export async function validateExecutionReconciliation(input: {
@@ -334,6 +336,72 @@ export async function deliverReconciledExecutions(
   }
 }
 
+async function settleNeverStartedRunHolds(db: Db, now: Date) {
+  const effectiveHold = or(
+    inArray(issueRecoveryActions.status, ["active", "escalated"]),
+    sql`${issueRecoveryActions.evidence}->'automaticRecovery'->>'replay' = 'blocked'`,
+  );
+  await db.transaction(async (tx) => {
+    const holds = await tx
+      .select({ action: issueRecoveryActions, run: heartbeatRuns })
+      .from(issueRecoveryActions)
+      .innerJoin(
+        issues,
+        and(
+          eq(issues.companyId, issueRecoveryActions.companyId),
+          eq(issues.id, issueRecoveryActions.sourceIssueId),
+          ne(issues.status, "blocked"),
+        ),
+      )
+      .innerJoin(
+        heartbeatRuns,
+        and(
+          eq(heartbeatRuns.companyId, issueRecoveryActions.companyId),
+          eq(heartbeatRuns.id, canonicalExecutionUuid(sql`${issueRecoveryActions.evidence}->>'runId'`)),
+          sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueRecoveryActions.sourceIssueId}::text`,
+        ),
+      )
+      .where(
+        and(
+          eq(issueRecoveryActions.cause, LEGACY_RECOVERY_CAUSE),
+          effectiveHold,
+          eq(heartbeatRuns.status, "cancelled"),
+          eq(heartbeatRuns.errorCode, "execution_reconciliation_required"),
+          isNull(heartbeatRuns.startedAt),
+        ),
+      )
+      .for("update", { of: issueRecoveryActions, skipLocked: true });
+    for (const { action, run } of holds) {
+      const neverStarted = await isPreDispatchOwnershipWaitVerified(tx as unknown as Db, run);
+      if (!neverStarted) continue;
+      await tx
+        .update(issueRecoveryActions)
+        .set({
+          status: "resolved",
+          outcome: "false_positive",
+          resolvedAt: now,
+          updatedAt: now,
+          nextAction: "The held run never started. Continue the task.",
+          resolutionNote: "The held run was cancelled before it started, so it left no outcome to reconcile.",
+          wakePolicy: null,
+          monitorPolicy: null,
+          evidence: sql`${issueRecoveryActions.evidence} || jsonb_build_object('automaticRecovery',
+            coalesce(${issueRecoveryActions.evidence}->'automaticRecovery', '{}'::jsonb) || '{"replay":"never_started"}'::jsonb)`,
+        })
+        .where(eq(issueRecoveryActions.id, action.id));
+      await persistActivity(tx as unknown as Db, {
+        companyId: action.companyId,
+        actorType: "system",
+        actorId: "execution-recovery",
+        action: "issue.execution_recovery_settled",
+        entityType: "issue",
+        entityId: action.sourceIssueId,
+        details: { recoveryActionId: action.id, outcome: "false_positive", runNeverStarted: true },
+      });
+    }
+  });
+}
+
 /**
  * Failed execution is a system responsibility, not a user questionnaire. After
  * automatic recovery is ruled out, preserve evidence and stop without replay.
@@ -384,6 +452,7 @@ export async function settleUnrecoverableExecutions(
       });
     }
   });
+  await settleNeverStartedRunHolds(db, now);
   // Filter eligibility before applying the batch limit. A queue of sessions
   // awaiting replacement must not starve settled incidents behind it.
   const candidates = await db

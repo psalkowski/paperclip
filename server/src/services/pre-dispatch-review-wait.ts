@@ -1,4 +1,4 @@
-import { and, eq, inArray, isNotNull, or } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, ne, or } from "drizzle-orm";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED } from "./native-local-process-stop.js";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
@@ -35,6 +35,19 @@ export function isPreDispatchReviewWait(
     (finalResponseWait || (run.controllerBootId === null && run.controllerLeaseExpiresAt === null && run.executionStage === null));
 }
 
+function isPreDispatchOwnershipWait(run: Run): boolean {
+  const wait = run.resultJson?.executionWait as { recoveryActionId?: unknown } | undefined;
+  return run.runtimeMode === "legacy" && run.status === "cancelled" &&
+    run.errorCode === "execution_reconciliation_required" &&
+    run.resultJson?.stopReason === run.errorCode &&
+    run.resultJson?.timeoutSource === "stale_queued_run_gate" &&
+    wait?.recoveryActionId === null &&
+    run.startedAt === null && run.runtimeModeResolvedAt === null &&
+    run.processPid === null && run.processGroupId === null && run.processStartedAt === null &&
+    run.nativeIssueId === null && run.nativeSessionId === null && run.sessionIdAfter === null &&
+    run.controllerBootId === null && run.controllerLeaseExpiresAt === null && run.executionStage === null;
+}
+
 /** The row receipt is a candidate, not permission to discard conflicting
  * retained execution or cleanup evidence. Historical false holds must be
  * checked against the same evidence that gates explicit user admission. */
@@ -56,6 +69,23 @@ export async function isPreDispatchReviewWaitVerified(db: Db, run: Run): Promise
       inArray(heartbeatRunEvents.eventType, ["adapter.invoke", PROCESS_START_REQUESTED, PROCESS_IDENTITY_RECORDED,
         "harness.ready", "session.started", "session.resumed", "session.updated", "turn.started",
         "provider.event", "provider.rpc_result", "tool.execution.started"])),
+  )).limit(1);
+  return !execution;
+}
+
+export async function isPreDispatchOwnershipWaitVerified(db: Db, run: Run): Promise<boolean> {
+  if (!isPreDispatchOwnershipWait(run)) return false;
+  const [coordinator] = await db.select({ id: nativeRunFinalizations.runId }).from(nativeRunFinalizations).where(and(
+    eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.runId, run.id),
+  )).limit(1);
+  if (coordinator) return false;
+  const [lease] = await db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
+    eq(environmentLeases.companyId, run.companyId), eq(environmentLeases.heartbeatRunId, run.id),
+  )).limit(1);
+  if (lease) return false;
+  const [execution] = await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
+    eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.id),
+    or(isNotNull(heartbeatRunEvents.sourceEventId), ne(heartbeatRunEvents.eventType, "lifecycle")),
   )).limit(1);
   return !execution;
 }

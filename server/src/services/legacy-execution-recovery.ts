@@ -1,11 +1,12 @@
 import { hasRequiredWorkspaceRecovery, preserveWorkspaceRestoreRecoveryMetadata, LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "./workspace-restore-recovery-state.js";
 import { hasUnrestoredRemoteWorkspace, preserveLegacyWorkspaceRestoreSources, type LegacyWorkspaceRestoreSource } from "./legacy-workspace-restore-recovery.js";
-import { isPreDispatchReviewWaitVerified } from "./pre-dispatch-review-wait.js";
+import { hasBlockedStageHandoff } from "./blocked-stage-handoff.js";
+import { isPreDispatchOwnershipWaitVerified, isPreDispatchReviewWaitVerified } from "./pre-dispatch-review-wait.js";
 import { hasWorkspaceRestoreFailure } from "@paperclipai/shared";
 import { normalizeMaxTurnStopReason } from "./heartbeat-stop-metadata.js";
 import { claimedAdapterType, hasConversationContinuationPolicy } from "./conversation-continuation.js";
 import { randomUUID } from "node:crypto";
-import { and, desc, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, ne, or, sql, type SQL } from "drizzle-orm";
 import { environmentLeases, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { issueRecoveryActionService } from "./issue-recovery-actions.js";
 import { parseIssueExecutionState } from "./issue-execution-policy.js";
@@ -66,11 +67,30 @@ export function legacyExecutionNeedsReconciliation(
   );
 }
 
+async function isSupersededByStageHandoff(db: Db, run: Run): Promise<boolean> {
+  const issueId = run.contextSnapshot?.issueId;
+  if (typeof issueId !== "string" || !(await isPreDispatchOwnershipWaitVerified(db, run))) return false;
+  return hasBlockedStageHandoff(db, run.companyId, issueId, run.agentId);
+}
+
+async function isRefusedRunReplaced(db: Db, run: Run): Promise<boolean> {
+  const issueId = run.contextSnapshot?.issueId;
+  if (typeof issueId !== "string" || !(await isPreDispatchOwnershipWaitVerified(db, run))) return false;
+  const [replacement] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.agentId, run.agentId),
+    sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`,
+    ne(heartbeatRuns.id, run.id),
+    sql`${heartbeatRuns.createdAt} > (select refused.created_at from ${heartbeatRuns} refused where refused.id = ${run.id})`,
+  )).limit(1);
+  return Boolean(replacement);
+}
+
 /** Review-wait receipts are only exempt after retained execution evidence agrees.
  * The synchronous classifier stays conservative for callers without a DB proof. */
 export async function legacyExecutionNeedsReconciliationWithEvidence(db: Db, run: Run): Promise<boolean> {
   return await hasUnrestoredRemoteWorkspace(db, run) ||
-    (legacyExecutionNeedsReconciliation(run) && !(await isPreDispatchReviewWaitVerified(db, run)));
+    (legacyExecutionNeedsReconciliation(run) && !(await isPreDispatchReviewWaitVerified(db, run)) &&
+      !(await isSupersededByStageHandoff(db, run)));
 }
 
 /** Persist the failed legacy run, owned lock release and operator decision together. */
@@ -145,6 +165,7 @@ export async function terminalizeLegacyExecution(input: {
       ? retainedLeaseIds.length > 0 || hasRequiredWorkspaceRecovery(updated.resultJson)
       : !input.reconcileIfNeeded || await legacyExecutionNeedsReconciliationWithEvidence(tx as unknown as Db, updated);
     if (!needsRecovery) return updated;
+    if (await isRefusedRunReplaced(tx as unknown as Db, updated)) return updated;
     if (!input.recordRestoreFailureOnly && task?.executionRunId === run.id)
       await tx
         .update(issues)
